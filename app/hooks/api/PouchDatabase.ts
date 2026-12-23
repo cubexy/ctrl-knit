@@ -204,41 +204,49 @@ export class PouchDatabase {
    * @returns void (clears conflict(s))
    */
   private async handleConflict(changedDoc: PouchDB.Core.ExistingDocument<PouchDB.Core.ChangesMeta>) {
-    if (!changedDoc._conflicts || changedDoc._conflicts.length === 0) {
-      return;
-    }
+    let current = changedDoc;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (!current._conflicts?.length) return;
 
-    const conflictingDocumentRevisions = (await Promise.all(
-      changedDoc._conflicts.map((conflictId) => this.localDb.get(changedDoc._id, { rev: conflictId }))
-    )) as CouchDbProject[];
+      try {
+        const conflictingRevisions = (await Promise.all(
+          current._conflicts.map((conflictId) => this.localDb.get(current._id, { rev: conflictId }))
+        )) as CouchDbProject[];
+        const currentRevision = current as CouchDbProject;
+        const revisions = [currentRevision, ...conflictingRevisions];
+        // Keep the existing last-write-wins policy for other project fields.
+        const winningRevision = revisions.reduce((revisionA, revisionB) => {
+          const revADate = new Date(revisionA.updatedAt).getTime();
+          const revBDate = new Date(revisionB.updatedAt).getTime();
 
-    const currentDocumentRevision = changedDoc as CouchDbProject;
-    // use newest timestamp, with the revision ID as a tie-breaker
-    const winningRevision = [currentDocumentRevision, ...conflictingDocumentRevisions].reduce(
-      (revisionA, revisionB) => {
-        const revADate = new Date(revisionA.updatedAt).getTime();
-        const revBDate = new Date(revisionB.updatedAt).getTime();
+          if (revBDate !== revADate) {
+            return revBDate > revADate ? revisionB : revisionA;
+          }
+          return revisionB._rev > revisionA._rev ? revisionB : revisionA;
+        });
+        // Legacy projects may not have trackedTime; their accumulated time is zero.
+        const trackedTime = revisions.reduce((highest, revision) => Math.max(highest, revision.trackedTime ?? 0), 0);
+        const { _rev, _conflicts, ...winningDocument } = winningRevision;
 
-        if (revBDate !== revADate) {
-          return revBDate > revADate ? revisionB : revisionA;
+        // Write even if the current revision already wins, so a concurrent edit is
+        // detected before any conflict leaf is removed.
+        await this.localDb.put({
+          ...winningDocument,
+          _id: currentRevision._id,
+          _rev: currentRevision._rev,
+          trackedTime
+        });
+        for (const document of conflictingRevisions) {
+          await this.localDb.remove(document._id, document._rev);
         }
-        return revisionB._rev > revisionA._rev ? revisionB : revisionA;
+        return;
+      } catch (error) {
+        if (!error || typeof error !== "object" || !("name" in error) || error.name !== "conflict" || attempt === 2) {
+          throw error;
+        }
+        // Another write or resolver changed a leaf; recalculate from the latest tree.
+        current = await this.localDb.get(changedDoc._id, { conflicts: true });
       }
-    );
-
-    if (winningRevision._rev !== currentDocumentRevision._rev) {
-      // promote conflicting winner before removing any of the conflict leaves.
-      const { _rev, _conflicts, ...winningDocument } = winningRevision;
-      await this.localDb.put({
-        ...winningDocument,
-        _id: currentDocumentRevision._id,
-        _rev: currentDocumentRevision._rev
-      });
-    }
-
-    // remove the original losing conflict revisions after resolution succeeds
-    for (const document of conflictingDocumentRevisions) {
-      await this.localDb.remove(document._id, document._rev);
     }
   }
 
